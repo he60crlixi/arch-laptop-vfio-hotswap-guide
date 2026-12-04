@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=启动 Windows 11 游戏机
+Comment=一键热切 RTX 5070 Ti + 独占 8 性能核 + 2MB 大页启动 Win11 并打开 Looking Glass
+Exec=konsole -e bash -c 'vfio-vm start; echo; echo "按回车关闭此终端窗口..."; read -r'
+Icon=computer
+Terminal=false
+Categories=System;Game;

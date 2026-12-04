@@ -1,0 +1,12 @@
+[Unit]
+Description=VFIO eBPF dGPU Shield (only when Intel iGPU drives a connected display)
+After=local-fs.target systemd-modules-load.service systemd-udevd.service ghelper-gpu-boot.service
+Before=graphical.target multi-user.target display-manager.service nvidia-powerd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/vfio-ebpf-shield.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

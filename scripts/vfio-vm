@@ -1,0 +1,434 @@
+#!/usr/bin/env bash
+# vfio-vm: ROG Strix G16 (RTX 5070 Ti Mobile) 无重启热切换显卡直通一键控制器
+# 结合 G-Helper eBPF dGPU 屏蔽，实现 KDE Wayland 零黑屏、零重启热切
+# 用法: vfio-vm <start|stop|status|bind-vfio|bind-nvidia|linux-gpu <on|off>|lg> [--force] [--no-lg]
+
+set -euo pipefail
+
+VM_NAME="win11-xlite"
+GPU_PCI="0000:02:00.0"
+AUD_PCI="0000:02:00.1"
+DATA_MNT="/mnt/data"
+HUGEPAGES_2M=8192   # 16 GiB (8192 * 2MB)
+HOST_USER="leid"
+GPU_HELPER="/usr/local/lib/ghelper/gpu-helper"
+
+C_G='\033[1;32m'
+C_Y='\033[1;33m'
+C_R='\033[1;31m'
+C_C='\033[1;36m'
+C_N='\033[0m'
+
+log()  { printf "${C_C}[vfio-vm]${C_N} %s\n" "$*"; }
+ok()   { printf "${C_G}[OK]${C_N} %s\n" "$*"; }
+warn() { printf "${C_Y}[WARN]${C_N} %s\n" "$*"; }
+err()  { printf "${C_R}[ERR]${C_N} %s\n" "$*" >&2; }
+
+need_root() {
+    if [[ $EUID -ne 0 ]]; then
+        exec sudo -- "$0" "$@"
+    fi
+}
+
+pci_driver() {
+    local dev="$1"
+    if [[ -L "/sys/bus/pci/devices/$dev/driver" ]]; then
+        basename "$(readlink -f "/sys/bus/pci/devices/$dev/driver")"
+    else
+        echo "none"
+    fi
+}
+
+vm_state() {
+    virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -n 1 | tr -d '\r' || echo "undefined"
+}
+
+bpf_allow_self() {
+    if [[ -x "$GPU_HELPER" ]]; then
+        sudo -n "$GPU_HELPER" bpf-block allow-pid "$$" >/dev/null 2>&1 || true
+    fi
+}
+
+bpf_status() {
+    if [[ -x "$GPU_HELPER" ]]; then
+        "$GPU_HELPER" bpf-block status 2>/dev/null || echo "unknown"
+    else
+        echo "unavailable"
+    fi
+}
+
+bpf_on() {
+    if [[ -x "$GPU_HELPER" ]]; then
+        nvidia-modprobe -c=0 -u 2>/dev/null || true; "$GPU_HELPER" bpf-block on "$GPU_PCI" >/dev/null 2>&1 && ok "eBPF dGPU 屏蔽已开启（宿主桌面进程无法占卡）" || warn "eBPF 屏蔽开启失败"
+    fi
+}
+
+bpf_off() {
+    if [[ -x "$GPU_HELPER" ]]; then
+        "$GPU_HELPER" bpf-block off >/dev/null 2>&1 && ok "eBPF dGPU 屏蔽已关闭" || true
+    fi
+}
+
+check_gpu_holders() {
+    local targets=()
+    for p in /dev/nvidia* "/dev/dri/by-path/pci-${GPU_PCI}-card" "/dev/dri/by-path/pci-${GPU_PCI}-render"; do
+        [[ -e "$p" ]] && targets+=("$p")
+    done
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        return 0
+    fi
+    local pids
+    pids=$(fuser "${targets[@]}" 2>/dev/null || true)
+    if [[ -n "$pids" ]]; then
+        err "以下进程仍在占用独显（$GPU_PCI），为防止桌面异常已中止热切："
+        ps -fp $(echo "$pids" | tr ' ' '\n' | sort -u | tr '\n' ' ') 2>/dev/null || true
+        warn "提示：如刚开启开机 eBPF 屏蔽，请先重启一次让 SDDM/KDE 在屏蔽状态下启动。"
+        return 1
+    fi
+    return 0
+}
+
+pause_ghelper() {
+    if pgrep -x ghelper >/dev/null 2>&1; then
+        log "暂停 G-Helper 进程，避免 NVML 轮询干扰热切..."
+        pkill -TERM -x ghelper 2>/dev/null || true
+        sleep 1
+    fi
+}
+
+wake_pci() {
+    for d in "$GPU_PCI" "$AUD_PCI"; do
+        [[ -w "/sys/bus/pci/devices/$d/power/control" ]] && echo on > "/sys/bus/pci/devices/$d/power/control" || true
+    done
+    sleep 0.3
+}
+
+cmd_bind_vfio() {
+    need_root bind-vfio
+    bpf_allow_self
+    local gdrv adrv
+    gdrv=$(pci_driver "$GPU_PCI")
+    adrv=$(pci_driver "$AUD_PCI")
+    if [[ "$gdrv" == "vfio-pci" && "$adrv" == "vfio-pci" ]]; then
+        ok "独显与独显音频已在 vfio-pci 模式"
+        return 0
+    fi
+
+    pause_ghelper
+    check_gpu_holders
+    wake_pci
+
+    log "卸载 NVIDIA 内核模块..."
+    local loaded_mods=()
+    for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
+        lsmod | grep -q "^${m}\b" && loaded_mods+=("$m")
+    done
+    if [[ ${#loaded_mods[@]} -gt 0 ]]; then
+        if ! modprobe -r "${loaded_mods[@]}" 2>/dev/null; then
+            sleep 0.5
+            for m in "${loaded_mods[@]}"; do
+                if lsmod | grep -q "^${m}\b"; then
+                    rmmod "$m" 2>/dev/null || { err "卸载模块 $m 失败（仍有进程占用）"; return 1; }
+                fi
+            done
+        fi
+    fi
+
+    log "解绑旧驱动并绑定 vfio-pci..."
+    modprobe vfio-pci
+    for d in "$GPU_PCI" "$AUD_PCI"; do
+        local cur
+        cur=$(pci_driver "$d")
+        if [[ "$cur" != "none" && "$cur" != "vfio-pci" ]]; then
+            echo "$d" > "/sys/bus/pci/drivers/$cur/unbind" 2>/dev/null || true
+        fi
+        echo "vfio-pci" > "/sys/bus/pci/devices/$d/driver_override"
+        echo "$d" > /sys/bus/pci/drivers_probe
+    done
+
+    sleep 0.5
+    gdrv=$(pci_driver "$GPU_PCI")
+    adrv=$(pci_driver "$AUD_PCI")
+    if [[ "$gdrv" == "vfio-pci" && "$adrv" == "vfio-pci" ]]; then
+        # VFIO 模式下已无 /dev/nvidia*，临时卸掉 eBPF 映射，归还时重新挂载
+        bpf_off
+        ok "热切成功：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
+    else
+        err "绑定失败：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
+        return 1
+    fi
+}
+
+cmd_bind_nvidia() {
+    need_root bind-nvidia
+    bpf_allow_self
+    local st
+    st=$(vm_state)
+    if [[ "$st" == "running" || "$st" == "运行" || "$st" == "运行中" ]]; then
+        err "虚拟机 $VM_NAME 仍在运行，请先关闭虚拟机再归还显卡！"
+        return 1
+    fi
+
+    log "从 vfio-pci 解绑并归还给 NVIDIA 驱动..."
+    for d in "$AUD_PCI" "$GPU_PCI"; do
+        echo "" > "/sys/bus/pci/devices/$d/driver_override" 2>/dev/null || true
+        if [[ "$(pci_driver "$d")" == "vfio-pci" ]]; then
+            echo "$d" > /sys/bus/pci/drivers/vfio-pci/unbind 2>/dev/null || true
+        fi
+    done
+
+    for m in nvidia nvidia_modeset nvidia_uvm nvidia_drm; do
+        modprobe "$m" 2>/dev/null || true
+    done
+
+    for d in "$GPU_PCI" "$AUD_PCI"; do
+        echo "$d" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    done
+
+    for _ in $(seq 1 20); do
+        [[ "$(pci_driver "$GPU_PCI")" == "nvidia" ]] && break
+        sleep 0.3
+    done
+
+    udevadm settle -t 5 2>/dev/null || true
+
+    local gdrv adrv
+    gdrv=$(pci_driver "$GPU_PCI")
+    adrv=$(pci_driver "$AUD_PCI")
+    if [[ "$gdrv" == "nvidia" ]]; then
+        ok "显卡已归还 Linux：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
+        # 归还后立即开启 eBPF 屏蔽，防止桌面进程占卡并保持下次随时热切
+        bpf_on
+    else
+        warn "归还完成但状态需核对：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
+    fi
+}
+
+cmd_linux_gpu() {
+    need_root linux-gpu "${1:-}"
+    case "${1:-}" in
+        on)
+            [[ "$(pci_driver "$GPU_PCI")" != "nvidia" ]] && cmd_bind_nvidia
+            bpf_off
+            ok "Linux 应用现在可以自由使用 RTX 5070 Ti Mobile（注意：使用完请关闭占卡程序并执行 vfio-vm linux-gpu off 再热切 VM）"
+            ;;
+        off)
+            bpf_on
+            ;;
+        *)
+            echo "用法: vfio-vm linux-gpu <on|off>"
+            exit 2
+            ;;
+    esac
+}
+
+alloc_hugepages() {
+    local cur
+    cur=$(cat /proc/sys/vm/nr_hugepages)
+    if (( cur >= HUGEPAGES_2M )); then
+        ok "2MB 内存大页已就绪 ($cur 页)"
+        return 0
+    fi
+    log "整理内存并动态分配 16GiB (2MB × $HUGEPAGES_2M) 大页..."
+    sync
+    echo 3 > /proc/sys/vm/drop_caches
+    echo 1 > /proc/sys/vm/compact_memory
+    echo "$HUGEPAGES_2M" > /proc/sys/vm/nr_hugepages
+    cur=$(cat /proc/sys/vm/nr_hugepages)
+    if (( cur >= HUGEPAGES_2M )); then
+        ok "大页分配成功：$cur / $HUGEPAGES_2M (16 GiB)"
+    else
+        warn "仅分配到 $cur / $HUGEPAGES_2M 页（内存碎片较多），释放大页以防启动失败..."
+        echo 0 > /proc/sys/vm/nr_hugepages
+        return 1
+    fi
+}
+
+isolate_host_cpus() {
+    log "将宿主 Linux 进程隔离到能效核 (8-23)，8 个性能核 (0-7) 独占给 Windows..."
+    systemctl set-property --runtime -- system.slice AllowedCPUs=8-23 2>/dev/null || true
+    systemctl set-property --runtime -- user.slice AllowedCPUs=8-23 2>/dev/null || true
+    systemctl set-property --runtime -- init.scope AllowedCPUs=8-23 2>/dev/null || true
+    for c in /sys/devices/system/cpu/cpu[0-7]/cpufreq/scaling_governor; do
+        [[ -w "$c" ]] && echo performance > "$c" 2>/dev/null || true
+    done
+    for c in /sys/devices/system/cpu/cpu[0-7]/cpufreq/energy_performance_preference; do
+        [[ -w "$c" ]] && echo performance > "$c" 2>/dev/null || true
+    done
+    for c in /sys/devices/system/cpu/cpu[0-7]/cpufreq/scaling_max_freq; do
+        [[ -w "$c" ]] && echo 4600000 > "$c" 2>/dev/null || true
+    done
+    ok "P-Core 0-7 已独占 + performance 稳频 4.6GHz（防 96°C 过热掉帧）"
+}
+
+restore_host_cpus() {
+    log "恢复宿主 Linux 全部 24 核 (0-23) 及默认调度..."
+    systemctl set-property --runtime -- system.slice AllowedCPUs=0-23 2>/dev/null || true
+    systemctl set-property --runtime -- user.slice AllowedCPUs=0-23 2>/dev/null || true
+    systemctl set-property --runtime -- init.scope AllowedCPUs=0-23 2>/dev/null || true
+    for c in /sys/devices/system/cpu/cpu[0-7]/cpufreq/scaling_governor; do
+        [[ -w "$c" ]] && echo powersave > "$c" 2>/dev/null || true
+    done
+    for c in /sys/devices/system/cpu/cpu[0-7]/cpufreq/energy_performance_preference; do
+        [[ -w "$c" ]] && echo balance_performance > "$c" 2>/dev/null || true
+    done
+    for d in /sys/devices/system/cpu/cpu[0-7]/cpufreq; do
+        [[ -r "$d/cpuinfo_max_freq" && -w "$d/scaling_max_freq" ]] && cat "$d/cpuinfo_max_freq" > "$d/scaling_max_freq" 2>/dev/null || true
+    done
+    ok "宿主 24 核与默认频率/功耗策略已恢复"
+}
+
+free_hugepages() {
+    echo 0 > /proc/sys/vm/nr_hugepages 2>/dev/null || true
+    ok "已释放全部内存大页"
+}
+
+detect_user_gui_env() {
+    local uid pid env_file
+    uid=$(id -u "$HOST_USER")
+    GUI_XDG_RUNTIME_DIR="/run/user/$uid"
+    GUI_WAYLAND_DISPLAY=""
+    GUI_DISPLAY=""
+    GUI_DBUS=""
+    pid=$(pgrep -u "$HOST_USER" -x plasmashell | head -n 1 || true)
+    if [[ -n "$pid" && -r "/proc/$pid/environ" ]]; then
+        GUI_WAYLAND_DISPLAY=$(tr '\0' '\n' < "/proc/$pid/environ" | awk -F= '$1=="WAYLAND_DISPLAY"{print $2; exit}')
+        GUI_DISPLAY=$(tr '\0' '\n' < "/proc/$pid/environ" | awk -F= '$1=="DISPLAY"{print $2; exit}')
+        GUI_DBUS=$(tr '\0' '\n' < "/proc/$pid/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n 1 | cut -d= -f2-)
+    fi
+    if [[ -z "$GUI_WAYLAND_DISPLAY" ]]; then
+        GUI_WAYLAND_DISPLAY=$(ls "$GUI_XDG_RUNTIME_DIR" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -n 1 || echo "wayland-0")
+    fi
+    [[ -z "$GUI_DISPLAY" ]] && GUI_DISPLAY=":0" || true
+    [[ -z "$GUI_DBUS" ]] && GUI_DBUS="unix:path=$GUI_XDG_RUNTIME_DIR/bus" || true
+}
+
+cmd_launch_lg() {
+    if pgrep -u "$HOST_USER" -f "/looking-glass-client" >/dev/null 2>&1; then
+        ok "Looking Glass 已在运行"
+        return 0
+    fi
+    detect_user_gui_env
+    log "启动 Looking Glass 窗口（WAYLAND_DISPLAY=$GUI_WAYLAND_DISPLAY，按 F12 切换捕获，F12+Q 退出）..."
+    if [[ $EUID -eq 0 ]]; then
+        sudo -u "$HOST_USER" \
+            XDG_RUNTIME_DIR="$GUI_XDG_RUNTIME_DIR" \
+            WAYLAND_DISPLAY="$GUI_WAYLAND_DISPLAY" \
+            DISPLAY="$GUI_DISPLAY" \
+            DBUS_SESSION_BUS_ADDRESS="$GUI_DBUS" \
+            systemd-run --user --no-block --setenv=WAYLAND_DISPLAY="$GUI_WAYLAND_DISPLAY" --setenv=XDG_RUNTIME_DIR="$GUI_XDG_RUNTIME_DIR" /usr/local/bin/looking-glass-client >/dev/null 2>&1
+    else
+        systemd-run --user --no-block --setenv=WAYLAND_DISPLAY="$GUI_WAYLAND_DISPLAY" --setenv=XDG_RUNTIME_DIR="$GUI_XDG_RUNTIME_DIR" /usr/local/bin/looking-glass-client >/dev/null 2>&1
+    fi
+}
+
+cmd_start() {
+    need_root start "$@"
+    local no_lg=0
+    for arg in "$@"; do [[ "$arg" == "--no-lg" ]] && no_lg=1; done
+
+    local st
+    st=$(vm_state)
+    if [[ "$st" == "undefined" ]]; then
+        err "虚拟机 $VM_NAME 尚未定义"
+        return 1
+    fi
+
+    cmd_bind_vfio
+
+    if findmnt -rn "$DATA_MNT" >/dev/null 2>&1; then
+        log "卸载 $DATA_MNT 以便把 1TB 西数游戏盘直通给 Windows..."
+        if ! umount "$DATA_MNT"; then
+            err "无法卸载 $DATA_MNT（有程序正在使用该目录），为保护数据已中止！"
+            fuser -vm "$DATA_MNT" 2>&1 || true
+            return 1
+        fi
+        ok "$DATA_MNT 已安全卸载"
+    fi
+
+    if virsh -c qemu:///system dumpxml "$VM_NAME" 2>/dev/null | grep -q '<hugepages'; then
+        alloc_hugepages || { err "XML 启用了大页但当前连续内存不足，请关闭部分后台应用后重试"; return 1; }
+    fi
+
+    isolate_host_cpus
+    if [[ "$st" != "running" && "$st" != "运行" && "$st" != "运行中" ]]; then
+        log "启动虚拟机 $VM_NAME..."
+        virsh -c qemu:///system start "$VM_NAME"
+        ok "虚拟机 $VM_NAME 已启动！"
+    else
+        ok "虚拟机 $VM_NAME 已在运行"
+    fi
+
+    if [[ "$no_lg" -eq 0 ]]; then
+        sleep 2
+        cmd_launch_lg
+    fi
+}
+
+cmd_stop() {
+    need_root stop "$@"
+    local force=0
+    for arg in "$@"; do [[ "$arg" == "--force" ]] && force=1; done
+
+    pkill -TERM -f "/looking-glass-client" 2>/dev/null || true
+
+    local st
+    st=$(vm_state)
+    if [[ "$st" == "running" || "$st" == "运行" || "$st" == "运行中" ]]; then
+        if [[ "$force" -eq 1 ]]; then
+            warn "强制断电关闭 $VM_NAME..."
+            virsh -c qemu:///system destroy "$VM_NAME"
+        else
+            log "发送 ACPI 关机信号给 $VM_NAME（最多等待 45 秒）..."
+            virsh -c qemu:///system shutdown --mode agent,acpi "$VM_NAME" >/dev/null 2>&1 || virsh -c qemu:///system shutdown "$VM_NAME" >/dev/null 2>&1 || true
+            for _ in $(seq 1 45); do
+                st=$(vm_state)
+                [[ "$st" != "running" && "$st" != "运行" && "$st" != "运行中" ]] && break
+                sleep 1
+            done
+            st=$(vm_state)
+            if [[ "$st" == "running" || "$st" == "运行" || "$st" == "运行中" ]]; then
+                err "等待关机超时，请到 Windows 内手动关机或使用 vfio-vm stop --force"
+                return 1
+            fi
+        fi
+        ok "虚拟机 $VM_NAME 已关闭"
+    fi
+
+    free_hugepages
+    restore_host_cpus
+    cmd_bind_nvidia
+
+    if ! findmnt -rn "$DATA_MNT" >/dev/null 2>&1; then
+        log "重新挂载 $DATA_MNT 到 Linux..."
+        mount "$DATA_MNT" && ok "$DATA_MNT 已恢复挂载" || warn "$DATA_MNT 挂载失败，请手动检查"
+    fi
+}
+
+cmd_status() {
+    bpf_allow_self
+    echo "================ vfio-vm 状态 ================"
+    echo "GPU ($GPU_PCI):  driver=$(pci_driver "$GPU_PCI")  power=$(cat /sys/bus/pci/devices/$GPU_PCI/power_state 2>/dev/null || echo ?)"
+    echo "AUD ($AUD_PCI):  driver=$(pci_driver "$AUD_PCI")"
+    echo "eBPF Shield:     $(sudo -n "$GPU_HELPER" bpf-block status 2>/dev/null || echo '需要 sudo 查看')"
+    echo "VM  ($VM_NAME):  $(vm_state)"
+    echo "Hugepages (2MB): $(cat /proc/sys/vm/nr_hugepages) pages ($(($(cat /proc/sys/vm/nr_hugepages) * 2)) MiB)"
+    echo "KVMFR (/dev/kvmfr0): $(ls -lh /dev/kvmfr0 2>/dev/null | awk '{print $1,$3,$4}' || echo 'missing')"
+    echo "Data ($DATA_MNT): $(findmnt -rn -o SOURCE,FSTYPE "$DATA_MNT" 2>/dev/null || echo '未挂载 (可供 VM 独占)')"
+    echo "G-Helper:        $(pgrep -x ghelper >/dev/null 2>&1 && echo '运行中' || echo '未运行')"
+    echo "=============================================="
+}
+
+case "${1:-status}" in
+    start)       shift; cmd_start "$@" ;;
+    stop)        shift; cmd_stop "$@" ;;
+    status)      cmd_status ;;
+    bind-vfio)   cmd_bind_vfio ;;
+    bind-nvidia) cmd_bind_nvidia ;;
+    linux-gpu)   shift; cmd_linux_gpu "$@" ;;
+    lg)          cmd_launch_lg ;;
+    *)
+        echo "用法: vfio-vm <start|stop|status|bind-vfio|bind-nvidia|linux-gpu <on|off>|lg> [--force] [--no-lg]"
+        exit 2
+        ;;
+esac

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=打开 Looking Glass 画面
+Comment=连接正在运行的 Windows 11 虚拟机画面（2560x1600@240Hz）
+Exec=/usr/local/bin/vfio-vm lg
+Icon=video-display
+Terminal=false
+Categories=System;Game;

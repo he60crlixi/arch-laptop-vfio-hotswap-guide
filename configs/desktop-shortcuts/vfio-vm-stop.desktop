@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=关闭 Windows 11 并归还显卡
+Comment=安全关闭 Win11 虚拟机，归还 RTX 5070 Ti 给 Linux 并重新挂载 1TB 游戏盘
+Exec=konsole -e bash -c 'vfio-vm stop; echo; echo "按回车关闭此终端窗口..."; read -r'
+Icon=system-shutdown
+Terminal=false
+Categories=System;Game;
