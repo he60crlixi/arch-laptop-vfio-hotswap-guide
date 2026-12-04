@@ -40,7 +40,57 @@ pci_driver() {
 }
 
 vm_state() {
+    if ! systemctl is-active --quiet libvirtd.service; then
+        echo "shut off (libvirtd stopped)"
+        return 0
+    fi
     virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null | head -n 1 | tr -d '\r' || echo "undefined"
+}
+
+start_vm_network_and_dae() {
+    if ! systemctl is-active --quiet libvirtd.service; then
+        log "按需启动 libvirtd 服务..."
+        systemctl start libvirtd.service
+    fi
+    if ! ip link show virbr0 >/dev/null 2>&1; then
+        log "拉起虚拟网络 default (virbr0)..."
+        virsh -c qemu:///system net-start default >/dev/null 2>&1 || true
+    fi
+    if [[ -f /etc/dae/config.dae ]] && systemctl is-active --quiet dae.service; then
+        if ! grep -qE '^[[:space:]]*lan_interface:.*virbr0' /etc/dae/config.dae; then
+            if grep -qE '^[[:space:]]*wan_interface:' /etc/dae/config.dae; then
+                sed -i '/^[[:space:]]*wan_interface:/a\    lan_interface: virbr0' /etc/dae/config.dae
+                if /usr/bin/dae validate -c /etc/dae/config.dae >/dev/null 2>&1; then
+                    systemctl reload dae.service && ok "dae 已动态绑定 virbr0（虚拟机智能分流已开启）" || warn "dae 重载失败"
+                else
+                    sed -i '/^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$/d' /etc/dae/config.dae
+                    warn "dae 配置校验失败，已回滚 lan_interface"
+                fi
+            fi
+        fi
+    fi
+}
+
+stop_vm_network_and_dae() {
+    if systemctl is-active --quiet libvirtd.service; then
+        if virsh -c qemu:///system list --state-running --name 2>/dev/null | grep -q .; then
+            warn "仍有其他虚拟机运行，保留 libvirtd 与 virbr0"
+            return 0
+        fi
+    fi
+    if [[ -f /etc/dae/config.dae ]] && grep -qE '^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$' /etc/dae/config.dae; then
+        sed -i '/^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$/d' /etc/dae/config.dae
+        if systemctl is-active --quiet dae.service; then
+            /usr/bin/dae validate -c /etc/dae/config.dae >/dev/null 2>&1 && systemctl reload dae.service && ok "dae 已解绑 virbr0" || warn "dae 重载失败"
+        fi
+    fi
+    if ip link show virbr0 >/dev/null 2>&1; then
+        virsh -c qemu:///system net-destroy default >/dev/null 2>&1 && ok "已关闭虚拟网络 default (virbr0 / dnsmasq)" || true
+    fi
+    if systemctl is-active --quiet libvirtd.service; then
+        systemctl stop libvirtd.service 2>/dev/null || true
+        ok "已停止 libvirtd（平时零虚拟机后台进程）"
+    fi
 }
 
 bpf_allow_self() {
@@ -114,6 +164,7 @@ cmd_bind_vfio() {
         return 0
     fi
 
+    bpf_on
     pause_ghelper
     check_gpu_holders
     wake_pci
@@ -177,6 +228,8 @@ cmd_bind_nvidia() {
         fi
     done
 
+    # 临时开启 eBPF 屏蔽防止驱动重新探测瞬间被桌面合成器抢占，归还完成后自动解除
+    bpf_on
     for m in nvidia nvidia_modeset nvidia_uvm nvidia_drm; do
         modprobe "$m" 2>/dev/null || true
     done
@@ -196,9 +249,10 @@ cmd_bind_nvidia() {
     gdrv=$(pci_driver "$GPU_PCI")
     adrv=$(pci_driver "$AUD_PCI")
     if [[ "$gdrv" == "nvidia" ]]; then
-        ok "显卡已归还 Linux：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
-        # 归还后立即开启 eBPF 屏蔽，防止桌面进程占卡并保持下次随时热切
-        bpf_on
+        # 短暂延迟等桌面热插拔事件结束后关闭 eBPF 屏蔽，让宿主机立即可自由使用独显
+        sleep 0.5
+        bpf_off
+        ok "显卡已归还 Linux 且已解除屏蔽，宿主机现在可直接调用独显：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
     else
         warn "归还完成但状态需核对：$GPU_PCI=$gdrv, $AUD_PCI=$adrv"
     fi
@@ -327,6 +381,8 @@ cmd_start() {
     local no_lg=0
     for arg in "$@"; do [[ "$arg" == "--no-lg" ]] && no_lg=1; done
 
+    start_vm_network_and_dae
+
     local st
     st=$(vm_state)
     if [[ "$st" == "undefined" ]]; then
@@ -403,6 +459,8 @@ cmd_stop() {
         log "重新挂载 $DATA_MNT 到 Linux..."
         mount "$DATA_MNT" && ok "$DATA_MNT 已恢复挂载" || warn "$DATA_MNT 挂载失败，请手动检查"
     fi
+
+    stop_vm_network_and_dae
 }
 
 cmd_status() {

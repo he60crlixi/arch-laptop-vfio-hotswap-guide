@@ -140,33 +140,100 @@
 
 ```text
 .
-├── README.md                              # 本指南（完整流程 + 12 个排错实录 + 经验总结）
+├── README.md                              # 本指南（完整流程 + 12 个排错实录 + 软件下载链接 + 经验总结）
+├── vfio-deck/                             # Phase 1：VFIO Deck 桌面控制中心源码（Tauri v2 + Rust + React）
+├── docs/
+│   └── PHASE2_ARCHITECTURE.md             # Phase 2：通用一键傻瓜式 VFIO 配置向导总架构蓝图（规划中）
 ├── scripts/
-│   ├── vfio-vm                            # 一键启停/热切/CPU隔离/4.6GHz稳频/2MB大页主控脚本
+│   ├── vfio-vm                            # 一键启停/热切/自动eBPF/按需libvirt+dae/CPU隔离/4.6GHz稳频主控脚本
 │   ├── vfio-ebpf-shield.sh                # 开机 eBPF dGPU 屏蔽脚本（含 nvidia-modprobe 预建节点）
 │   └── vfio-ebpf-shield.service           # systemd 开机自启服务
 └── configs/
     ├── looking-glass-client.ini           # Looking Glass B7（KDE Wayland 1.8x 缩放 + 双缓冲最优配置）
     ├── SSDT1_nvpcf.asl                    # ASUS ROG Strix G16 140W 解锁 ACPI 源码（ACPI0003+PNP0C0A+NVDA0820）
     ├── win11-xlite.sanitized.xml          # 脱敏后的 Libvirt 完整 XML（需替换序列号与游戏盘 by-id）
-    └── desktop-shortcuts/                 # KDE 开始菜单一键启停快捷方式
+    └── desktop-shortcuts/                 # 传统 KDE 快捷方式（已被 vfio-deck 桌面软件替代，仅留作参考）
 ```
 
 ---
 
-## 6. 日常使用与快捷键速查
+## 6. VFIO Deck 桌面控制中心（Phase 1）与日常使用
 
-- **一键启动游戏机**：终端 `vfio-vm start` 或开始菜单点「启动 Windows 11 游戏机」
-- **一键关机归还显卡 + 挂回游戏盘**：终端 `vfio-vm stop` 或开始菜单点「关闭 Windows 11 并归还显卡」
-- **重连 Looking Glass / 查状态**：`vfio-vm lg` / `vfio-vm status`
-- **Looking Glass 快捷键**：
-  - `F12`：锁定 / 释放键鼠（锁定后 `Win` 键与 `Alt+Tab` 均传给 Windows）
-  - `F12 + F`：全屏 / 窗口切换
-  - `F12 + Q`：退出画面窗口（虚拟机后台继续运行）
+为了替代零散的终端命令和 3 个桌面快捷方式，本仓库内置了基于 **Tauri v2 + Rust + React** 开发的桌面控制中心 **`vfio-deck/`**：
+
+- **一键控制**：启动 Windows VM、唤起 Looking Glass、优雅停止 VM、二次确认强制断电、静默启动 VM。
+- **全自动独显与 eBPF 生命周期**：
+  - 启动 Windows VM 时，自动开启 eBPF 屏蔽 → 校验无占卡进程 → 卸载 `nvidia` 绑定 `vfio-pci` → 拉起 VM；
+  - 停止 Windows VM 后，归还 `nvidia` 驱动并自动解除 eBPF 屏蔽，**Linux 宿主机立即可直接使用独显**，无需手动切换。
+- **零开机常驻虚拟机后台**：
+  - `libvirtd`、`virbr0`（`dnsmasq`）和 `dae` 的 `lan_interface: virbr0` 均随 `vfio-vm start/stop` 按需启停，平时开机零虚拟机后台进程。
+- **文件共享与工具热插**：一键打开 `~/VMShare`（Virtio-FS 共享盘）、一键打包并热插 Windows 工具光盘（`virtio-win-guest-tools.exe` + `WinFsp`）。
+- **系统托盘常驻**：关闭窗口自动最小化到托盘，托盘菜单可直接启停 VM 与唤起 Looking Glass。
+
+### 编译安装 VFIO Deck（Arch Linux）
+
+```bash
+sudo pacman -S --needed webkit2gtk-4.1 libayatana-appindicator librsvg base-devel
+cd vfio-deck
+npm install
+npm run tauri build
+sudo install -m 755 src-tauri/target/release/vfio-deck /usr/local/bin/vfio-deck
+```
+
+### Looking Glass 常用快捷键
+
+- `F12`：锁定 / 释放键鼠（锁定后 `Win` 键与 `Alt+Tab` 均传给 Windows）
+- `F12 + F`：全屏 / 窗口切换
+- `F12 + Q`：退出画面窗口（虚拟机后台继续运行）
 
 ---
 
-## 7. 核心经验总结
+## 7. 必备软件与 Windows EXE 下载链接汇总
+
+### Linux 宿主机侧软件
+
+| 软件 / 组件 | 用途 | 获取方式 / 官方链接 |
+| :--- | :--- | :--- |
+| **QEMU / Libvirt / OVMF / SWTPM** | KVM 虚拟化核心、UEFI 与 TPM 2.0 | `sudo pacman -S qemu-full libvirt edk2-ovmf swtpm dnsmasq` |
+| **virtiofsd** | Virtio-FS 宿主机与虚拟机原生高速共享目录后端 | `sudo pacman -S virtiofsd` |
+| **acpica (`iasl`)** | 反编译宿主机 `SSDT` 并编译满血功耗 `SSDT1.dat` | `sudo pacman -S acpica` |
+| **xorriso** | 打包 Windows 工具光盘 ISO 热插给虚拟机 | `sudo pacman -S xorriso` |
+| **Looking Glass B7（客户端 + `kvmfr`）** | 零拷贝低延迟 240Hz 共享内存画面输出 | [Looking Glass 官网下载](https://looking-glass.io/downloads) / [GitHub Releases](https://github.com/gnif/LookingGlass/releases) |
+| **G-Helper Linux（含 `gpu-helper` eBPF）** | 华硕本风扇/功耗控制及内核层 eBPF 独显屏蔽 | [ghelper-linux GitHub](https://github.com/seerge/g-helper) / 本机 eBPF helper |
+| **dae**（可选） | eBPF 透明代理，动态绑定 `virbr0` 实现 VM 智能分流 | [dae GitHub](https://github.com/daeuniverse/dae) / AUR `dae` |
+| **VFIO Deck** | 本仓库自带 Tauri v2 桌面控制中心 | 见本仓库 [`vfio-deck/`](./vfio-deck) |
+
+### Windows 虚拟机侧软件与 EXE 安装包（推荐按顺序安装）
+
+| 顺序 | 软件 / 安装包 | 用途 | 官方下载链接 |
+| :---: | :--- | :--- | :--- |
+| 1 | **`virtio-win-guest-tools.exe`** | 一键安装 VirtIO 驱动 + **SPICE 共享剪贴板 (`vdagent`)** + **QEMU Guest Agent（优雅关机）** + **VirtIO-FS 服务** | [直链下载最新版 EXE](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-guest-tools.exe) / [完整 virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) |
+| 2 | **`winfsp-*.msi`** | Windows 文件系统代理，配合 VirtIO-FS 将宿主机 `~/VMShare` 映射为 `Z:` 盘 | [WinFsp GitHub Releases](https://github.com/winfsp/winfsp/releases/latest) / [官网](https://winfsp.dev/rel/) |
+| 3 | **NVIDIA GeForce Game Ready Driver (`.exe`)** | 笔记本 RTX 独显官方驱动（装完需确保已挂载 `SSDT1.dat` 避免 Code 43 与锁 65W） | [NVIDIA 官方驱动下载](https://www.nvidia.cn/drivers/lookup/) |
+| 4 | **`looking-glass-host-setup.exe`** | Looking Glass B7 Windows 采集端（**版本号须与宿主机客户端一致**） | [Looking Glass 官方下载页（选 Windows Host）](https://looking-glass.io/downloads) |
+| 5 | **Virtual Display Driver (IDD)**（可选） | 当物理显卡无外接 HDMI/DP 欺骗器时，提供 `2560×1600 @ 240Hz` 虚拟显示器给 Looking Glass 采集 | [Virtual-Display-Driver GitHub Releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) |
+
+> **提示**：在 **VFIO Deck** 界面中点击 **「热插 Windows 工具光盘」**，可直接把 `virtio-win-guest-tools.exe` 和最新版 `winfsp-*.msi` 打包成虚拟光驱热插到正在运行的 Windows 虚拟机中。
+
+---
+
+## 8. 第二期规划：通用一键傻瓜式配置向导
+
+为了将这套方案推广到更多新装 Linux 的机器上，第二期（**暂未开发，架构设计已就绪**）计划将 **VFIO Deck** 扩展为全自动配置向导，完整设计蓝图见：
+
+- 📄 **[docs/PHASE2_ARCHITECTURE.md](./docs/PHASE2_ARCHITECTURE.md)**
+
+核心规划包含六大模块：
+1. **硬件体检与拓扑探测**：自动识别 IOMMU 分组、双显卡/MUX、CPU 大小核拓扑、物理地址位宽。
+2. **宿主机环境部署器**：一键安装依赖、配置 `kvmfr`、eBPF 屏蔽、Looking Glass、Virtio-FS 与 `dae` 按需分流。
+3. **ACPI 虚拟电池与满血功耗生成器**：自动提取本机 `NVDA0820` 并编译 `SSDT1.dat`。
+4. **Libvirt XML 智能生成器**：按本机硬件自动生成脱敏的 Q35 + OVMF + TPM 2.0 配置。
+5. **Windows 工具与驱动光盘打包器**：一键拉取/导入显卡驱动、Looking Glass Host、VirtIO Guest Tools、WinFsp 并打包热插进 VM 供用户手动安装。
+6. **事务快照与一键回滚**：所有系统文件修改前自动备份，失败可安全回滚。
+
+---
+
+## 9. 核心经验总结
 
 1. **排错永远先拿数据，不靠猜**：`nvidia-smi` 一眼锁定 `65W + P4`，6 秒 `intel-rapl` + 频率/温度采样一眼抓出 `96°C → 1.66 GHz` 周期降频，`kscreen-doctor -o` 一眼看出 `1.8×` 缩放导致的 `1423×889` 发糊。
 2. **笔记本 VFIO 与台式机最大的区别在 ACPI**：想要笔记本独显既不报 Code 43 又能跑出标称满血 TGP，`PNP0C0A`（电池）+ `ACPI0003`（插电）+ 本机提取的 `NVDA0820`（NVPCF 功耗表）缺一不可。
