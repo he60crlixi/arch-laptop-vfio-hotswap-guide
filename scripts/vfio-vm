@@ -59,7 +59,7 @@ bpf_status() {
 
 bpf_on() {
     if [[ -x "$GPU_HELPER" ]]; then
-        /usr/bin/nvidia-modprobe -c=0 2>/dev/null || true; /usr/bin/nvidia-modprobe -u 2>/dev/null || true; /usr/bin/nvidia-modprobe -m 2>/dev/null || true; "$GPU_HELPER" bpf-block on "$GPU_PCI" >/dev/null 2>&1 && ok "eBPF dGPU 屏蔽已开启（宿主桌面进程无法占卡）" || warn "eBPF 屏蔽开启失败"
+        /usr/bin/nvidia-modprobe 2>/dev/null || true; /usr/bin/nvidia-modprobe -c=0 2>/dev/null || true; /usr/bin/nvidia-modprobe -u 2>/dev/null || true; /usr/bin/nvidia-modprobe -m 2>/dev/null || true; [[ -c /dev/nvidiactl ]] || mknod -m 666 /dev/nvidiactl c 195 255 || true; [[ -c /dev/nvidia0 ]] || mknod -m 666 /dev/nvidia0 c 195 0 || true; "$GPU_HELPER" bpf-block on "$GPU_PCI" >/dev/null 2>&1 && ok "eBPF dGPU 屏蔽已开启（宿主桌面进程无法占卡）" || warn "eBPF 屏蔽开启失败"
     fi
 }
 
