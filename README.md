@@ -117,7 +117,7 @@
 
 ---
 
-## 4. 全程踩坑与排错实录（12 个真实案例）
+## 4. 全程踩坑与排错实录（13 个真实案例）
 
 | # | 现象 / 报错 | 真正根因 | 最终解决方案 |
 | --- | --- | --- | --- |
@@ -133,6 +133,7 @@
 | 10 | 进《幻兽帕鲁》最高/中画质帧数不变（60~100 帧），`nvidia-smi` 显示 **`64W / 65W` + `P4`** | 虚拟机缺主板 `ACPI\NVDA0820 (NVPCF)` 功耗框架，显卡被锁在 VBIOS 保底 `65W`（即使已加 `ACPI0003` 交流电源也解不开） | 反编译本机 `SSDT29` 提取真实 `NVDA0820`（`ACBT=0x0190 +50W`，`AMAT=0xC8 +25W`）编译进 `SSDT1.dat`，**直冲 140W 满血** |
 | 11 | 140W 满血后，游戏每隔固定几秒突然掉到极低帧再恢复 | 宿主机实测：140W 共用热管把 CPU 压到 `46W`，P-Core 冲 `5.2 GHz` 瞬间撞 **`96°C`** 触发过热降频到 **`1.66 GHz`**，1 秒后回弹 | `vfio-vm start` 自动把 P-Core `0-7` 稳频在 **`4.6 GHz`**（温度降至 82~90°C）+ Looking Glass 改双缓冲同步（`jitRender=no` + `doubleBuffer=yes`），彻底稳帧 |
 | 12 | 键盘打字卡顿、`Win` 键无效、`vfio-vm stop` 45 秒超时、`vfio-vm lg` 普通用户无效 | 键盘走旧 PS/2；KDE 拦截 `Win` 键；Win X-Lite 忽略 ACPI 关机；脚本 `set -e` 下 `[[ -z ... ]]` 退出且漏判中文 `运行` 状态 | 增加 USB 3.0 HID 键盘；进画面按 `F12` 捕获 `Win` 键；加 `qemu-guest-agent` 通道 + `--mode agent,acpi`；改用 `systemd-run --user` 启动 Looking Glass 并修复脚本边界判断 |
+| 13 | `vfio-vm` 报 `/sys/bus/pci/devices/0000:02:00.0/driver_override: 没有那个文件或目录`，`lspci` 里独显整个消失 | G-Helper 开着**持久 Eco 模式**（`/etc/ghelper/persistent-gpu-mode` = `eco`），`ghelper-gpu-boot.service` 每次开机写 `dgpu_disable=1`，固件直接把独显从 PCI 总线断电移除 | G-Helper 切回 **Standard（混合）** 并关闭持久 Eco 后重启；临时恢复：`echo 0 > /sys/devices/platform/asus-nb-wmi/dgpu_disable && echo 1 \| sudo tee /sys/bus/pci/rescan`。直通方案依赖 eBPF 屏蔽而非 Eco 断电，**两者不能同时用** |
 
 ---
 
@@ -140,12 +141,12 @@
 
 ```text
 .
-├── README.md                              # 本指南（完整流程 + 12 个排错实录 + 软件下载链接 + 经验总结）
+├── README.md                              # 本指南（完整流程 + 13 个排错实录 + 软件下载链接 + 经验总结）
 ├── vfio-deck/                             # Phase 1：VFIO Deck 桌面控制中心源码（Tauri v2 + Rust + React）
 ├── docs/
 │   └── PHASE2_ARCHITECTURE.md             # Phase 2：通用一键傻瓜式 VFIO 配置向导总架构蓝图（规划中）
 ├── scripts/
-│   ├── vfio-vm                            # 一键启停/热切/自动eBPF/按需libvirt+dae/CPU隔离/4.6GHz稳频主控脚本
+│   ├── vfio-vm                            # 一键启停/热切/占卡进程检测/eBPF/大页/libvirtd/virbr0/dae/游戏盘挂载/CPU隔离/4.6GHz稳频主控脚本
 │   ├── vfio-ebpf-shield.sh                # 开机 eBPF dGPU 屏蔽脚本（含 nvidia-modprobe 预建节点）
 │   └── vfio-ebpf-shield.service           # systemd 开机自启服务
 └── configs/
@@ -169,6 +170,35 @@
   - `libvirtd`、`virbr0`（`dnsmasq`）和 `dae` 的 `lan_interface: virbr0` 均随 `vfio-vm start/stop` 按需启停，平时开机零虚拟机后台进程。
 - **文件共享与工具热插**：一键打开 `~/VMShare`（Virtio-FS 共享盘）、一键打包并热插 Windows 工具光盘（`virtio-win-guest-tools.exe` + `WinFsp`）。
 - **系统托盘常驻**：关闭窗口自动最小化到托盘，托盘菜单可直接启停 VM 与唤起 Looking Glass。
+- **占卡进程检测与安全清理（新）**：
+  - 切 VFIO 前自动扫描占用独显的进程，区分「关键进程」（`kwin_wayland`、`plasmashell` 等桌面合成器/系统进程）与「可强杀」进程；
+  - 只有非关键进程占卡时，弹窗确认后开启 eBPF 屏蔽并强制结束它们（如 Firefox `rdd` 子进程会自动切回核显重建，网页不丢失）；取消则本次启动直接中止；
+  - 关键进程占卡时直接拒绝强杀，提示注销/重启桌面会话后再试，杜绝桌面崩溃。
+- **高级手动控制面板（新）**，每一项都带二次确认与「VM 运行中禁止」保护：
+  - 独显：手动切至 VFIO 直通态 / 归还宿主机 NVIDIA；
+  - eBPF 屏蔽：手动开启 / 关闭；
+  - 2MB 大页：手动分配 16 GiB（8192 页）/ 释放残留大页；
+  - `libvirtd`：手动启动 / 停止残留服务；
+  - 游戏盘 `/mnt/data`：安全卸载给 VM 独占 / VM 关闭后挂回 Linux（被占用时自动中止并列出 `fuser` 占用进程，VM 运行中严禁挂载）；
+  - 虚拟网络 `virbr0` 与 `dae` 分流：可独立开关，关闭 `dae` 分流不影响 NAT 上网。
+
+`vfio-deck` 通过 `sudo -n /usr/local/bin/vfio-vm <子命令>` 调用后端，对应新增子命令：
+
+```text
+vfio-vm bind-vfio [--kill-holders]   # 切 VFIO，可选自动清理非关键占卡进程
+vfio-vm gpu-holders [--prepare]      # 列出占用独显的进程（关键/可强杀）；--prepare 先做常规释放再扫描
+vfio-vm kill-gpu-holders             # 开启 eBPF 屏蔽并结束非关键占卡进程
+vfio-vm lg-stop                      # 关闭 Looking Glass 客户端
+vfio-vm net <on|off>                 # 开关 libvirt default 网络（virbr0 / dnsmasq）
+vfio-vm dae <on|off> | dae-status    # 开关 / 查询 dae 对 virbr0 的分流
+vfio-vm ebpf <on|off>                # 手动开关 eBPF 独显屏蔽
+vfio-vm hugepages <on|off>           # 手动分配 / 释放 2MB 大页
+vfio-vm libvirtd <on|off>            # 手动启停 libvirtd
+vfio-vm data <mount|umount>          # 游戏盘挂回 Linux / 安全卸载给 VM
+```
+
+> [!WARNING]
+> 如果你同时装了 G-Helper，**不要**开启它的「Eco / 持久 Eco」GPU 模式：它会在开机时写 `dgpu_disable=1` 把独显从 PCI 总线上断电移除，`vfio-vm` 将找不到 `0000:02:00.0`（见排错实录 #13）。本方案只需要 G-Helper 的 eBPF 屏蔽功能。
 
 ### 编译安装 VFIO Deck（Arch Linux）
 

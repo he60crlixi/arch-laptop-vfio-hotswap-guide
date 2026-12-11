@@ -78,12 +78,7 @@ stop_vm_network_and_dae() {
             return 0
         fi
     fi
-    if [[ -f /etc/dae/config.dae ]] && grep -qE '^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$' /etc/dae/config.dae; then
-        sed -i '/^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$/d' /etc/dae/config.dae
-        if systemctl is-active --quiet dae.service; then
-            /usr/bin/dae validate -c /etc/dae/config.dae >/dev/null 2>&1 && systemctl reload dae.service && ok "dae 已解绑 virbr0" || warn "dae 重载失败"
-        fi
-    fi
+    dae_unbind_virbr0 || true
     if ip link show virbr0 >/dev/null 2>&1; then
         virsh -c qemu:///system net-destroy default >/dev/null 2>&1 && ok "已关闭虚拟网络 default (virbr0 / dnsmasq)" || true
     fi
@@ -95,7 +90,10 @@ stop_vm_network_and_dae() {
 
 bpf_allow_self() {
     if [[ -x "$GPU_HELPER" ]]; then
-        sudo -n "$GPU_HELPER" bpf-block allow-pid "$$" >/dev/null 2>&1 || true
+        "$GPU_HELPER" bpf-block allow-pid "${BASHPID:-$$}" >/dev/null 2>&1 || true
+        if [[ "${BASHPID:-$$}" != "$$" ]]; then
+            "$GPU_HELPER" bpf-block allow-pid "$$" >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -120,7 +118,8 @@ bpf_off() {
     fi
 }
 
-check_gpu_holders() {
+get_gpu_holder_pids() {
+    bpf_allow_self
     local targets=()
     for p in /dev/nvidia* "/dev/dri/by-path/pci-${GPU_PCI}-card" "/dev/dri/by-path/pci-${GPU_PCI}-render"; do
         [[ -e "$p" ]] && targets+=("$p")
@@ -128,14 +127,28 @@ check_gpu_holders() {
     if [[ ${#targets[@]} -eq 0 ]]; then
         return 0
     fi
-    local pids
-    pids=$(fuser "${targets[@]}" 2>/dev/null || true)
-    if [[ -n "$pids" ]]; then
-        err "以下进程仍在占用独显（$GPU_PCI），为防止桌面异常已中止热切："
-        ps -fp $(echo "$pids" | tr ' ' '\n' | sort -u | tr '\n' ' ') 2>/dev/null || true
-        warn "提示：如刚开启开机 eBPF 屏蔽，请先重启一次让 SDDM/KDE 在屏蔽状态下启动。"
-        return 1
-    fi
+    fuser "${targets[@]}" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -un || true
+}
+
+is_critical_gpu_holder() {
+    local comm="$1"
+    case "$comm" in
+        kwin_wayland|kwin_x11|plasmashell|Xorg|Xwayland|sddm|sddm-helper|gnome-shell|mutter|hyprland|Hyprland|sway|wayfire|weston|systemd|init|dbus-daemon|dbus-broker|pipewire|wireplumber|polkitd|vfio-deck)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+wait_gpu_release() {
+    local i pids
+    for i in 1 2 3 4 5 6 7; do
+        pids=$(get_gpu_holder_pids)
+        [[ -z "$pids" ]] && return 0
+        sleep 0.25
+    done
     return 0
 }
 
@@ -143,8 +156,132 @@ pause_ghelper() {
     if pgrep -x ghelper >/dev/null 2>&1; then
         log "暂停 G-Helper 进程，避免 NVML 轮询干扰热切..."
         pkill -TERM -x ghelper 2>/dev/null || true
-        sleep 1
+        sleep 0.8
     fi
+}
+
+prepare_gpu_release() {
+    local gdrv adrv
+    gdrv=$(pci_driver "$GPU_PCI")
+    adrv=$(pci_driver "$AUD_PCI")
+    if [[ "$gdrv" == "vfio-pci" && "$adrv" == "vfio-pci" ]]; then
+        return 0
+    fi
+    bpf_on
+    pause_ghelper
+    wait_gpu_release
+}
+
+cmd_gpu_holders() {
+    need_root gpu-holders "$@"
+    local prepare=0
+    for arg in "$@"; do [[ "$arg" == "--prepare" ]] && prepare=1; done
+
+    if [[ "$prepare" -eq 1 ]]; then
+        local gdrv adrv
+        gdrv=$(pci_driver "$GPU_PCI")
+        adrv=$(pci_driver "$AUD_PCI")
+        if [[ "$gdrv" == "vfio-pci" && "$adrv" == "vfio-pci" ]]; then
+            return 0
+        fi
+        # 先执行 eBPF 屏蔽（自动停 nvidia-powerd 并发送 udev remove 让桌面释放）与暂停 ghelper
+        prepare_gpu_release >&2
+    fi
+
+    local pids pid comm cmd crit
+    pids=$(get_gpu_holder_pids)
+    [[ -z "$pids" ]] && return 0
+    for pid in $pids; do
+        [[ -d "/proc/$pid" ]] || continue
+        comm=$(tr -d '\0\n' < "/proc/$pid/comm" 2>/dev/null || echo "unknown")
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | tr '|\n' '/ ' | sed 's/[[:space:]]*$//')
+        [[ -z "$cmd" ]] && cmd="$comm"
+        if is_critical_gpu_holder "$comm"; then
+            crit=1
+        else
+            crit=0
+        fi
+        printf '%s|%s|%s|%s\n' "$pid" "$comm" "$crit" "$cmd"
+    done
+}
+
+kill_non_critical_gpu_holders() {
+    local pids pid comm
+    local critical_list=()
+    local killable_list=()
+
+    # 先开启 eBPF 屏蔽 + 暂停 ghelper + 等待 nvidia-powerd / 桌面优雅释放
+    prepare_gpu_release
+
+    pids=$(get_gpu_holder_pids)
+    if [[ -z "$pids" ]]; then
+        ok "开启 eBPF 屏蔽后占卡进程已自动释放，独显已空闲"
+        return 0
+    fi
+
+    for pid in $pids; do
+        [[ -d "/proc/$pid" ]] || continue
+        [[ "$pid" == "$$" ]] && continue
+        comm=$(tr -d '\0\n' < "/proc/$pid/comm" 2>/dev/null || echo "unknown")
+        if is_critical_gpu_holder "$comm"; then
+            critical_list+=("${pid}:${comm}")
+        else
+            killable_list+=("$pid")
+        fi
+    done
+
+    if [[ ${#critical_list[@]} -gt 0 ]]; then
+        err "检测到关键系统/桌面进程正在占用独显，禁止强制结束：${critical_list[*]}"
+        warn "请先注销桌面会话或重启后再尝试热切。"
+        return 2
+    fi
+
+    if [[ ${#killable_list[@]} -eq 0 ]]; then
+        return 0
+    fi
+
+    log "正在强制结束占用独显的非关键进程: ${killable_list[*]} ..."
+    for pid in "${killable_list[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    sleep 0.6
+    for pid in "${killable_list[@]}"; do
+        if [[ -d "/proc/$pid" ]]; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    sleep 0.3
+
+    pids=$(get_gpu_holder_pids)
+    if [[ -n "$pids" ]]; then
+        err "清理后仍有进程占用独显："
+        ps -fp $(echo "$pids" | tr '\n' ' ') 2>/dev/null || true
+        return 1
+    fi
+    ok "占卡进程已全部清理，独显已空闲"
+    return 0
+}
+
+cmd_kill_gpu_holders() {
+    need_root kill-gpu-holders
+    kill_non_critical_gpu_holders
+}
+
+check_gpu_holders() {
+    local kill_mode="${1:-0}"
+    local pids
+    pids=$(get_gpu_holder_pids)
+    if [[ -n "$pids" ]]; then
+        if [[ "$kill_mode" -eq 1 ]]; then
+            kill_non_critical_gpu_holders
+            return $?
+        fi
+        err "以下进程仍在占用独显（$GPU_PCI），为防止桌面异常已中止热切："
+        ps -fp $(echo "$pids" | tr '\n' ' ') 2>/dev/null || true
+        warn "提示：如刚开启开机 eBPF 屏蔽，请先重启一次让 SDDM/KDE 在屏蔽状态下启动。"
+        return 1
+    fi
+    return 0
 }
 
 wake_pci() {
@@ -155,7 +292,9 @@ wake_pci() {
 }
 
 cmd_bind_vfio() {
-    need_root bind-vfio
+    need_root bind-vfio "$@"
+    local kill_holders=0
+    for arg in "$@"; do [[ "$arg" == "--kill-holders" ]] && kill_holders=1; done
     bpf_allow_self
     local gdrv adrv
     gdrv=$(pci_driver "$GPU_PCI")
@@ -165,9 +304,8 @@ cmd_bind_vfio() {
         return 0
     fi
 
-    bpf_on
-    pause_ghelper
-    check_gpu_holders
+    prepare_gpu_release
+    check_gpu_holders "$kill_holders"
     wake_pci
 
     log "卸载 NVIDIA 内核模块..."
@@ -381,7 +519,11 @@ cmd_launch_lg() {
 cmd_start() {
     need_root start "$@"
     local no_lg=0
-    for arg in "$@"; do [[ "$arg" == "--no-lg" ]] && no_lg=1; done
+    local kill_holders=0
+    for arg in "$@"; do
+        [[ "$arg" == "--no-lg" ]] && no_lg=1
+        [[ "$arg" == "--kill-holders" ]] && kill_holders=1
+    done
 
     start_vm_network_and_dae
 
@@ -392,7 +534,11 @@ cmd_start() {
         return 1
     fi
 
-    cmd_bind_vfio
+    if [[ "$kill_holders" -eq 1 ]]; then
+        cmd_bind_vfio --kill-holders
+    else
+        cmd_bind_vfio
+    fi
 
     if findmnt -rn "$DATA_MNT" >/dev/null 2>&1; then
         log "卸载 $DATA_MNT 以便把 1TB 西数游戏盘直通给 Windows..."
@@ -479,16 +625,259 @@ cmd_status() {
     echo "=============================================="
 }
 
+
+dae_bind_virbr0() {
+    if ! ip link show virbr0 >/dev/null 2>&1; then
+        err "虚拟网络 virbr0 未启动，请先开启虚拟网络再绑定 dae 分流"
+        return 1
+    fi
+    if [[ ! -f /etc/dae/config.dae ]]; then
+        err "未找到 /etc/dae/config.dae"
+        return 1
+    fi
+    if ! systemctl is-active --quiet dae.service; then
+        err "dae.service 未运行，无法绑定分流"
+        return 1
+    fi
+    if ! grep -qE '^[[:space:]]*lan_interface:.*virbr0' /etc/dae/config.dae; then
+        if grep -qE '^[[:space:]]*wan_interface:' /etc/dae/config.dae; then
+            sed -i '/^[[:space:]]*wan_interface:/a\    lan_interface: virbr0' /etc/dae/config.dae
+        else
+            err "/etc/dae/config.dae 中未找到 wan_interface 配置项"
+            return 1
+        fi
+    fi
+    if /usr/bin/dae validate -c /etc/dae/config.dae >/dev/null 2>&1; then
+        systemctl reload dae.service && ok "dae 已动态绑定 virbr0（虚拟机智能分流已开启）" || { err "dae 重载失败"; return 1; }
+    else
+        sed -i '/^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$/d' /etc/dae/config.dae
+        err "dae 配置校验失败，已回滚 lan_interface"
+        return 1
+    fi
+}
+
+dae_unbind_virbr0() {
+    if [[ -f /etc/dae/config.dae ]] && grep -qE '^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$' /etc/dae/config.dae; then
+        sed -i '/^[[:space:]]*lan_interface:[[:space:]]*virbr0[[:space:]]*$/d' /etc/dae/config.dae
+        if systemctl is-active --quiet dae.service; then
+            if /usr/bin/dae validate -c /etc/dae/config.dae >/dev/null 2>&1; then
+                systemctl reload dae.service && ok "dae 已解绑 virbr0（虚拟机代理分流已关闭）" || { err "dae 重载失败"; return 1; }
+            else
+                err "dae 配置校验失败"
+                return 1
+            fi
+        else
+            ok "已清理 /etc/dae/config.dae 中的 virbr0 绑定"
+        fi
+    else
+        ok "dae 当前未绑定 virbr0"
+    fi
+    # 清理 dae 解绑后残留的空 clsact qdisc，避免状态误判
+    if ip link show virbr0 >/dev/null 2>&1; then
+        if [[ -z "$(tc filter show dev virbr0 ingress 2>/dev/null)" && -z "$(tc filter show dev virbr0 egress 2>/dev/null)" ]]; then
+            tc qdisc del dev virbr0 clsact 2>/dev/null || true
+        fi
+    fi
+}
+
+cmd_dae_status() {
+    need_root dae-status
+    if ip link show virbr0 >/dev/null 2>&1         && systemctl is-active --quiet dae.service         && [[ -f /etc/dae/config.dae ]]         && grep -qE '^[[:space:]]*lan_interface:.*virbr0' /etc/dae/config.dae; then
+        echo "attached"
+    else
+        echo "detached"
+    fi
+}
+
+cmd_net() {
+    need_root net "${1:-}"
+    case "${1:-}" in
+        on)
+            if ! systemctl is-active --quiet libvirtd.service; then
+                log "启动 libvirtd 服务..."
+                systemctl start libvirtd.service
+            fi
+            if ip link show virbr0 >/dev/null 2>&1; then
+                ok "虚拟网络 default (virbr0) 已处于活动状态"
+            else
+                log "拉起虚拟网络 default (virbr0)..."
+                virsh -c qemu:///system net-start default >/dev/null 2>&1 && ok "虚拟网络 default (virbr0) 已启动" || { err "启动虚拟网络 default 失败"; return 1; }
+            fi
+            ;;
+        off)
+            dae_unbind_virbr0 || true
+            if ip link show virbr0 >/dev/null 2>&1; then
+                if systemctl is-active --quiet libvirtd.service; then
+                    virsh -c qemu:///system net-destroy default >/dev/null 2>&1 || true
+                fi
+                if ip link show virbr0 >/dev/null 2>&1; then
+                    warn "virbr0 仍残留，尝试强制清理网桥接口..."
+                    ip link set virbr0 down 2>/dev/null || true
+                    ip link delete virbr0 type bridge 2>/dev/null || true
+                fi
+                if ! ip link show virbr0 >/dev/null 2>&1; then
+                    ok "已关闭虚拟网络 default (virbr0)"
+                else
+                    err "关闭 virbr0 失败，请手动检查"
+                    return 1
+                fi
+            else
+                ok "虚拟网络 virbr0 已处于关闭状态"
+            fi
+            ;;
+        *)
+            echo "用法: vfio-vm net <on|off>"
+            exit 2
+            ;;
+    esac
+}
+
+cmd_dae() {
+    need_root dae "${1:-}"
+    case "${1:-}" in
+        on)  dae_bind_virbr0 ;;
+        off) dae_unbind_virbr0 ;;
+        *)
+            echo "用法: vfio-vm dae <on|off>"
+            exit 2
+            ;;
+    esac
+}
+
+cmd_ebpf() {
+    need_root ebpf "${1:-}"
+    case "${1:-}" in
+        on)  bpf_on ;;
+        off) bpf_off ;;
+        *)
+            echo "用法: vfio-vm ebpf <on|off>"
+            exit 2
+            ;;
+    esac
+}
+
+cmd_stop_lg() {
+    if ! pgrep -u "$HOST_USER" -f "/looking-glass-client" >/dev/null 2>&1; then
+        ok "Looking Glass 当前未运行"
+        return 0
+    fi
+    log "关闭 Looking Glass 客户端窗口..."
+    pkill -TERM -u "$HOST_USER" -f "/looking-glass-client" 2>/dev/null || true
+    for _ in $(seq 1 10); do
+        pgrep -u "$HOST_USER" -f "/looking-glass-client" >/dev/null 2>&1 || break
+        sleep 0.2
+    done
+    if pgrep -u "$HOST_USER" -f "/looking-glass-client" >/dev/null 2>&1; then
+        warn "Looking Glass 未响应 TERM，发送 SIGKILL..."
+        pkill -KILL -u "$HOST_USER" -f "/looking-glass-client" 2>/dev/null || true
+        sleep 0.2
+    fi
+    ok "Looking Glass 窗口已关闭"
+}
+
+cmd_hugepages() {
+    need_root hugepages "${1:-}"
+    case "${1:-}" in
+        on)
+            alloc_hugepages
+            ;;
+        off)
+            local st
+            st=$(vm_state)
+            if [[ "$st" == "running" || "$st" == "运行" || "$st" == "运行中" ]]; then
+                err "虚拟机 $VM_NAME 正在运行，禁止释放内存大页！"
+                return 1
+            fi
+            free_hugepages
+            ;;
+        *)
+            echo "用法: vfio-vm hugepages <on|off>"
+            exit 2
+            ;;
+    esac
+}
+
+cmd_libvirtd() {
+    need_root libvirtd "${1:-}"
+    case "${1:-}" in
+        on)
+            systemctl start libvirtd.service && ok "libvirtd 服务已启动"
+            ;;
+        off)
+            if systemctl is-active --quiet libvirtd.service; then
+                if virsh -c qemu:///system list --state-running --name 2>/dev/null | grep -q .; then
+                    err "仍有虚拟机正在运行，禁止停止 libvirtd 服务！"
+                    return 1
+                fi
+                systemctl stop libvirtd.service && ok "libvirtd 服务已停止"
+            else
+                ok "libvirtd 服务已处于停止状态"
+            fi
+            ;;
+        *)
+            echo "用法: vfio-vm libvirtd <on|off>"
+            exit 2
+            ;;
+    esac
+}
+
+cmd_data() {
+    need_root data "${1:-}"
+    case "${1:-}" in
+        mount)
+            local st
+            st=$(vm_state)
+            if [[ "$st" == "running" || "$st" == "运行" || "$st" == "运行中" ]]; then
+                err "虚拟机 $VM_NAME 正在运行，严禁在宿主机挂载 $DATA_MNT（防止双端读写损坏数据）！"
+                return 1
+            fi
+            if findmnt -rn "$DATA_MNT" >/dev/null 2>&1; then
+                ok "$DATA_MNT 已处于挂载状态"
+            else
+                log "挂载 $DATA_MNT 到 Linux..."
+                mount "$DATA_MNT" && ok "$DATA_MNT 已成功挂载" || { err "$DATA_MNT 挂载失败"; return 1; }
+            fi
+            ;;
+        umount)
+            if ! findmnt -rn "$DATA_MNT" >/dev/null 2>&1; then
+                ok "$DATA_MNT 已处于卸载状态"
+            else
+                log "安全卸载 $DATA_MNT..."
+                if ! umount "$DATA_MNT"; then
+                    err "无法卸载 $DATA_MNT（有程序正在占用）："
+                    fuser -vm "$DATA_MNT" 2>&1 || true
+                    return 1
+                fi
+                ok "$DATA_MNT 已安全卸载（可供 VM 独占）"
+            fi
+            ;;
+        *)
+            echo "用法: vfio-vm data <mount|umount>"
+            exit 2
+            ;;
+    esac
+}
+
 case "${1:-status}" in
     start)       shift; cmd_start "$@" ;;
     stop)        shift; cmd_stop "$@" ;;
     status)      cmd_status ;;
-    bind-vfio)   cmd_bind_vfio ;;
+    bind-vfio)        shift; cmd_bind_vfio "$@" ;;
+    gpu-holders)      shift; cmd_gpu_holders "$@" ;;
+    kill-gpu-holders) cmd_kill_gpu_holders ;;
     bind-nvidia) cmd_bind_nvidia ;;
     linux-gpu)   shift; cmd_linux_gpu "$@" ;;
     lg)          cmd_launch_lg ;;
+    lg-stop)     cmd_stop_lg ;;
+    net)         shift; cmd_net "$@" ;;
+    dae)         shift; cmd_dae "$@" ;;
+    dae-status)  cmd_dae_status ;;
+    ebpf)        shift; cmd_ebpf "$@" ;;
+    hugepages)   shift; cmd_hugepages "$@" ;;
+    libvirtd)    shift; cmd_libvirtd "$@" ;;
+    data)        shift; cmd_data "$@" ;;
     *)
-        echo "用法: vfio-vm <start|stop|status|bind-vfio|bind-nvidia|linux-gpu <on|off>|lg> [--force] [--no-lg]"
+        echo "用法: vfio-vm <start|stop|status|bind-vfio|bind-nvidia|linux-gpu|lg|lg-stop|net|dae|ebpf|hugepages|libvirtd|data> ..."
         exit 2
         ;;
 esac
