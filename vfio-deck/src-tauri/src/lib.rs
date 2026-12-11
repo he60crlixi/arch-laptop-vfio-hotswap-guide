@@ -119,7 +119,8 @@ fn is_service_active(name: &str) -> bool {
 }
 
 fn get_share_dir() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/leid".to_string());
+    let home = std::env::var("HOME")
+        .unwrap_or_else(|_| format!("/home/{}", std::env::var("USER").unwrap_or_default()));
     format!("{}/VMShare", home)
 }
 

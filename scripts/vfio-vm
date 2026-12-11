@@ -10,7 +10,21 @@ GPU_PCI="0000:02:00.0"
 AUD_PCI="0000:02:00.1"
 DATA_MNT="/mnt/data"
 HUGEPAGES_2M=8192   # 16 GiB (8192 * 2MB)
-HOST_USER="leid"
+# 桌面用户：可用 VFIO_HOST_USER 覆盖；否则依次取 sudo 调用者 → 当前图形会话用户 → 第一个普通用户(UID>=1000)
+detect_host_user() {
+    if [[ -n "${VFIO_HOST_USER:-}" ]]; then echo "$VFIO_HOST_USER"; return; fi
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then echo "$SUDO_USER"; return; fi
+    local s u
+    for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+        if [[ "$(loginctl show-session "$s" -p Type --value 2>/dev/null)" =~ ^(wayland|x11)$ ]]; then
+            u=$(loginctl show-session "$s" -p Name --value 2>/dev/null)
+            [[ -n "$u" && "$u" != "root" ]] && { echo "$u"; return; }
+        fi
+    done
+    if [[ "$(id -u)" -ne 0 ]]; then id -un; return; fi
+    getent passwd | awk -F: '$3>=1000 && $3<60000 {print $1; exit}'
+}
+HOST_USER="$(detect_host_user)"
 GPU_HELPER="/usr/local/lib/ghelper/gpu-helper"
 
 C_G='\033[1;32m'
